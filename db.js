@@ -11,11 +11,20 @@ const defaultDbPath = isServerless ? path.join(os.tmpdir(), 'inventory.db') : pa
 // หากมีการตั้งค่า TURSO_DATABASE_URL จะต่อ Cloud SQLite อัตโนมัติ
 const dbUrl = process.env.TURSO_DATABASE_URL || `file:${defaultDbPath}`;
 const authToken = process.env.TURSO_AUTH_TOKEN || undefined;
+const isPersistentDb = Boolean(process.env.TURSO_DATABASE_URL) || !isServerless;
 
 const db = createClient({
     url: dbUrl,
     authToken: authToken
 });
+
+async function safeAlter(sql) {
+    try {
+        await db.execute(sql);
+    } catch (e) {
+        // column already exists
+    }
+}
 
 async function initDb() {
     await db.execute(`
@@ -32,24 +41,6 @@ async function initDb() {
         )
     `);
 
-    try {
-        await db.execute("ALTER TABLE products ADD COLUMN size TEXT");
-    } catch (e) {
-        // column already exists
-    }
-
-    try {
-        await db.execute("ALTER TABLE products ADD COLUMN team TEXT DEFAULT 'team1'");
-    } catch (e) {
-        // column already exists
-    }
-
-    try {
-        await db.execute("ALTER TABLE logs ADD COLUMN team TEXT DEFAULT 'team1'");
-    } catch (e) {
-        // column already exists
-    }
-
     await db.execute(`
         CREATE TABLE IF NOT EXISTS logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,6 +51,38 @@ async function initDb() {
             note TEXT
         )
     `);
+
+    // เพิ่มคอลัมน์ใหม่แบบปลอดภัย (ไม่ลบข้อมูลเดิม)
+    await safeAlter("ALTER TABLE products ADD COLUMN size TEXT");
+    await safeAlter("ALTER TABLE products ADD COLUMN team TEXT DEFAULT 'team1'");
+    await safeAlter("ALTER TABLE products ADD COLUMN qrCode TEXT");
+    await safeAlter("ALTER TABLE products ADD COLUMN updatedAt TEXT");
+
+    await safeAlter("ALTER TABLE logs ADD COLUMN team TEXT DEFAULT 'team1'");
+    await safeAlter("ALTER TABLE logs ADD COLUMN productId INTEGER");
+    await safeAlter("ALTER TABLE logs ADD COLUMN qrCode TEXT");
+    await safeAlter("ALTER TABLE logs ADD COLUMN changeAmount INTEGER DEFAULT 0");
+    await safeAlter("ALTER TABLE logs ADD COLUMN beforeQty INTEGER");
+    await safeAlter("ALTER TABLE logs ADD COLUMN afterQty INTEGER");
+    await safeAlter("ALTER TABLE logs ADD COLUMN source TEXT DEFAULT 'ระบบ'");
+    await safeAlter("ALTER TABLE logs ADD COLUMN undone INTEGER DEFAULT 0");
+
+    // ตารางเก็บค่าตั้งค่าสแกน (เช่น โหมดรับเข้า/เบิกออก)
+    await db.execute('CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)');
+
+    // เติมรหัส qrCode อัตโนมัติเฉพาะสินค้าเดิมที่ยังไม่มีรหัส (ข้อมูลเดิมอยู่ครบ 100%)
+    const missingQrRes = await db.execute("SELECT id, team FROM products WHERE qrCode IS NULL OR TRIM(qrCode) = ''");
+    if (missingQrRes.rows && missingQrRes.rows.length > 0) {
+        const stmts = missingQrRes.rows.map((row) => {
+            const prefix = row.team === 'team2' ? '8852' : '8851';
+            const paddedId = String(row.id).padStart(9, '0');
+            return {
+                sql: "UPDATE products SET qrCode = ? WHERE id = ? AND (qrCode IS NULL OR TRIM(qrCode) = '')",
+                args: [`${prefix}${paddedId}`, row.id]
+            };
+        });
+        await db.batch(stmts, 'write');
+    }
 }
 
-module.exports = { db, initDb };
+module.exports = { db, initDb, isPersistentDb };
