@@ -831,19 +831,65 @@
             if (window.lucide) lucide.createIcons();
         }
 
+        const teamMemoryCache = { team1: null, team2: null };
+
         function switchTeam(teamName) {
             if (currentTeam === teamName) return;
+            // เก็บข้อมูลทีมเดิมลงแคชก่อนสลับ
+            teamMemoryCache[currentTeam] = {
+                products: products.slice(),
+                logs: logs.slice(),
+                version: currentDataVersion
+            };
             currentTeam = teamName;
             localStorage.setItem('stockmaster_team', currentTeam);
             currentDataVersion = '';
             lastServerPrefSeq = 0;
             updateTeamButtonsUI();
-            fetchProducts(); fetchLogs();
-            fetch(`${API_BASE}/version?team=${currentTeam}&t=${Date.now()}`, { cache: 'no-store' })
-                .then(r => r.ok ? r.json() : null)
-                .then(d => { if (d && d.scanPrefs) applyServerScanPrefs(d.scanPrefs); })
-                .catch(() => {});
+
+            const cached = teamMemoryCache[currentTeam];
+            if (cached && Array.isArray(cached.products)) {
+                products = cached.products.slice();
+                logs = (cached.logs || []).slice();
+                currentDataVersion = cached.version || '';
+                renderDashboard();
+                renderLogsTable();
+            } else {
+                products = [];
+                logs = [];
+                document.getElementById('statTotalItems').innerText = '...';
+                document.getElementById('statTotalStock').innerText = '...';
+                document.getElementById('statLowStock').innerText = '...';
+                document.getElementById('productTableBody').innerHTML = `<tr><td colspan="7" class="text-center py-8 text-slate-400">กำลังโหลดข้อมูล ${escapeHtml(getTeamDisplayName())}...</td></tr>`;
+                document.getElementById('logsTableBody').innerHTML = `<tr><td colspan="6" class="text-center py-8 text-slate-400">กำลังโหลดประวัติ...</td></tr>`;
+            }
+
+            Promise.all([
+                fetchProducts(),
+                fetchLogs(),
+                fetch(`${API_BASE}/version?team=${currentTeam}&t=${Date.now()}`, { cache: 'no-store' })
+                    .then(r => r.ok ? r.json() : null)
+                    .then(d => { if (d && d.scanPrefs && teamName === currentTeam) applyServerScanPrefs(d.scanPrefs); })
+                    .catch(() => {})
+            ]);
             showToast(`สลับไป ${getTeamDisplayName()} เรียบร้อยแล้ว`);
+        }
+
+        async function prefetchOtherTeam() {
+            const other = currentTeam === 'team1' ? 'team2' : 'team1';
+            if (teamMemoryCache[other]) return;
+            try {
+                const [pRes, lRes] = await Promise.all([
+                    fetch(`${API_BASE}/products?team=${other}&t=${Date.now()}`, { cache: 'no-store' }),
+                    fetch(`${API_BASE}/logs?team=${other}&t=${Date.now()}`, { cache: 'no-store' })
+                ]);
+                if (pRes.ok) {
+                    const pList = sortProductsThai(await pRes.json());
+                    const lList = lRes.ok ? await lRes.json() : [];
+                    const ver = pRes.headers.get('X-Lab-Version') || '';
+                    teamMemoryCache[other] = { products: pList, logs: lList, version: ver };
+                }
+            } catch (e) {}
         }
 
         async function fetchProducts(options = {}) {
@@ -869,6 +915,7 @@
                     if (cached && cached.length > 0 && cachedLogId > serverLogId) {
                         products = sortProductsThai(cached);
                         if (cachedVer) currentDataVersion = cachedVer;
+                        teamMemoryCache[teamBefore] = { products: products.slice(), logs: logs.slice(), version: currentDataVersion };
                         renderDashboard();
                         return;
                     }
@@ -878,6 +925,7 @@
                     currentDataVersion = serverVer;
                 }
                 products = serverRows;
+                teamMemoryCache[teamBefore] = { products: products.slice(), logs: logs.slice(), version: currentDataVersion };
                 saveEphemeralCache(teamBefore);
                 renderDashboard();
             } catch (e) {}
@@ -900,12 +948,14 @@
                     const cachedLogId = parseVersionLogId(cachedVer);
                     if (cached && cached.length > 0 && cachedLogId > serverTopLogId) {
                         logs = cached;
+                        if (teamMemoryCache[teamBefore]) teamMemoryCache[teamBefore].logs = logs.slice();
                         renderLogsTable();
                         return;
                     }
                 }
 
                 logs = serverLogs;
+                if (teamMemoryCache[teamBefore]) teamMemoryCache[teamBefore].logs = logs.slice();
                 saveEphemeralCache(teamBefore);
                 renderLogsTable();
             } catch (e) {}
@@ -2138,6 +2188,7 @@
                 }
             } catch (e) {}
             await Promise.all([fetchProducts(), fetchLogs()]);
+            prefetchOtherTeam();
 
             // รองรับกรณีเปิดลิงก์จาก QR Code โดยตรง เช่น ?qr=8851001001036&mode=in&amount=1 หรือ ?action=add
             const urlParams = new URLSearchParams(window.location.search);

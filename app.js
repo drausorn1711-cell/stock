@@ -190,13 +190,15 @@ router.get('/products', async (req, res) => {
     const team = req.query.team || 'team1';
     const allTeams = req.query.all === '1';
     try {
-        const result = allTeams
-            ? await db.execute('SELECT * FROM products')
-            : await db.execute({
-                sql: "SELECT * FROM products WHERE COALESCE(team, 'team1') = ?",
-                args: [team]
-            });
-        const v = await getTeamVersion(team);
+        const [result, v] = await Promise.all([
+            allTeams
+                ? db.execute('SELECT * FROM products')
+                : db.execute({
+                    sql: "SELECT * FROM products WHERE COALESCE(team, 'team1') = ?",
+                    args: [team]
+                }),
+            getTeamVersion(team)
+        ]);
         res.set('Access-Control-Expose-Headers', 'X-Lab-Persistent, X-Lab-Version');
         res.set('X-Lab-Persistent', isPersistentDb ? '1' : '0');
         res.set('X-Lab-Version', v);
